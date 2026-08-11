@@ -2,10 +2,8 @@ name: Weekly Chlorella Paper Watch
 
 on:
   schedule:
-    # Every Monday at 08:00 UTC
     - cron: "0 8 * * 1"
 
-  # Allows manual testing from the Actions tab
   workflow_dispatch:
 
 permissions:
@@ -33,7 +31,7 @@ jobs:
       - name: Check for new Chlorella papers
         env:
           OPENALEX_API_KEY: ${{ secrets.OPENALEX_API_KEY }}
-        run: python weekly_watch.py
+        run: python -u weekly_watch.py
 
       - name: Commit updated monitoring data
         run: |
