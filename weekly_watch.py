@@ -1,173 +1,483 @@
-#!/usr/bin/env python3
-"""Weekly Chlorella genetic-engineering literature watch.
-
-Designed for GitHub Actions. It searches only works newly added to OpenAlex since
-LOOKBACK_DAYS ago, applies the same deterministic screening rules as the main
-workflow, compares against a tracked seen-ID file, and writes any new plausible
-matches to data/latest_weekly_matches.csv plus data/weekly_issue.md.
-
-Environment variables:
-  OPENALEX_API_KEY   required
-  LOOKBACK_DAYS      optional, default 8
-"""
-
-import csv
+import urllib.request
+import urllib.parse
+import urllib.error
 import json
 import os
 import time
-import urllib.parse
-import urllib.request
-from datetime import date, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from chlorella_workflow import SEARCH_QUERIES, add_paper, classify, title_similarity
 
-ROOT = Path(__file__).resolve().parent
-DATA_DIR = ROOT / "data"
-DATA_DIR.mkdir(exist_ok=True)
-SEEN_FILE = DATA_DIR / "seen_openalex_ids.txt"
-MATCHES_FILE = DATA_DIR / "latest_weekly_matches.csv"
-ISSUE_FILE = DATA_DIR / "weekly_issue.md"
+# ==========================================================
+# SETTINGS
+# ==========================================================
+
+API_KEY = os.environ.get("OPENALEX_API_KEY", "").strip()
+
+if not API_KEY:
+    raise RuntimeError(
+        "OPENALEX_API_KEY is missing. "
+        "Add it as a GitHub Actions repository secret."
+    )
+
+BASE_URL = "https://api.openalex.org/works"
+
+folder = Path(__file__).resolve().parent
+data_folder = folder / "data"
+data_folder.mkdir(exist_ok=True)
+
+seen_file = data_folder / "seen_openalex_ids.txt"
+new_candidates_file = data_folder / "new_candidates.md"
+
+# Look back 8 days so weekly runs overlap slightly
+# and we don't miss papers indexed near the boundary.
+today_utc = datetime.now(timezone.utc).date()
+from_date = today_utc - timedelta(days=8)
+
+# Much smaller weekly query set.
+# Historical retrieval used many queries; weekly monitoring
+# only needs broad high-recall searches on newly indexed work.
+search_queries = [
+    'Chlorella AND (CRISPR OR Cas9 OR "genome editing" OR "gene editing")',
+    'Chlorella AND ("genetic transformation" OR transformant OR transgenic)',
+    'Chlorella AND (Agrobacterium OR electroporation OR electrotransformation)',
+    'Chlorella AND (overexpression OR "heterologous expression" OR "foreign gene")',
+    'Parachlorella AND (CRISPR OR transformation OR transgenic)',
+    'Auxenochlorella AND (CRISPR OR transformation OR transgenic)'
+]
 
 
-def get_key():
-    key = os.environ.get("OPENALEX_API_KEY", "").strip()
-    if not key:
-        raise SystemExit("OPENALEX_API_KEY is required for weekly_watch.py")
-    return key
+# ==========================================================
+# HELPERS
+# ==========================================================
+
+def reconstruct_abstract(inverted_index):
+    if not inverted_index:
+        return ""
+
+    words = []
+
+    for word, positions in inverted_index.items():
+        for position in positions:
+            words.append((position, word))
+
+    words.sort()
+
+    return " ".join(
+        word for position, word in words
+    )
 
 
-def load_seen():
-    if not SEEN_FILE.exists():
+def clean(text):
+    if not text:
+        return ""
+    return " ".join(str(text).lower().split())
+
+
+def get_authors(paper):
+    authors = []
+
+    for authorship in paper.get("authorships", []):
+        author = authorship.get("author") or {}
+        name = author.get("display_name", "")
+
+        if name:
+            authors.append(name)
+
+    return "; ".join(authors)
+
+
+def load_seen_ids():
+    if not seen_file.exists():
         return set()
-    return {line.strip() for line in SEEN_FILE.read_text(encoding="utf-8").splitlines() if line.strip()}
+
+    with open(seen_file, "r", encoding="utf-8") as f:
+        return {
+            line.strip()
+            for line in f
+            if line.strip()
+        }
 
 
-def save_seen(seen):
-    SEEN_FILE.write_text("\n".join(sorted(seen)) + "\n", encoding="utf-8")
+def save_seen_ids(ids):
+    with open(seen_file, "w", encoding="utf-8") as f:
+        for openalex_id in sorted(ids):
+            f.write(openalex_id + "\n")
 
 
-def search_new():
-    key = get_key()
-    lookback = int(os.environ.get("LOOKBACK_DAYS", "8"))
-    since = date.today() - timedelta(days=lookback)
-    store = {}
+# ==========================================================
+# STRICT SCREEN
+# ==========================================================
 
-    for i, query in enumerate(SEARCH_QUERIES, 1):
-        print(f"[{i}/{len(SEARCH_QUERIES)}] {query}")
-        cursor = "*"
-        while cursor:
-            params = {
-                "search": query,
-                "filter": f"from_created_date:{since.isoformat()}",
-                "per-page": 100,
-                "cursor": cursor,
-                "api_key": key,
-            }
-            url = "https://api.openalex.org/works?" + urllib.parse.urlencode(params)
-            try:
-                with urllib.request.urlopen(url, timeout=30) as response:
-                    data = json.loads(response.read().decode("utf-8"))
-            except Exception as exc:
-                print("  request error:", exc)
-                break
-            results = data.get("results", [])
-            if not results:
-                break
-            for paper in results:
-                add_paper(store, paper, query)
-            cursor = (data.get("meta") or {}).get("next_cursor")
-            time.sleep(0.08)
+chlorella_terms = [
+    "chlorella",
+    "parachlorella",
+    "auxenochlorella"
+]
 
-    print(f"Unique newly-indexed candidates: {len(store)}")
-    return list(store.values()), since
+strong_engineering_terms = [
+    "genetic transformation",
+    "stable transformation",
+    "nuclear transformation",
+    "chloroplast transformation",
+    "transgenic",
+    "crispr",
+    "cas9",
+    "cas12",
+    "genome editing",
+    "gene editing",
+    "transformant",
+    "transformants",
+    "agrobacterium",
+    "electroporation",
+    "electrotransformation",
+    "particle bombardment",
+    "biolistic",
+    "overexpression",
+    "overexpressed",
+    "heterologous expression",
+    "foreign gene",
+    "exogenous gene",
+    "stable integration"
+]
+
+review_terms = [
+    "this review",
+    "in this review",
+    "review article",
+    "mini-review",
+    "minireview",
+    "perspective",
+    "recent advances",
+    "recent progress",
+    "overview"
+]
+
+other_organism_patterns = [
+    "transgenic arabidopsis",
+    "engineered arabidopsis",
+    "arabidopsis expressing",
+    "transgenic saccharomyces",
+    "engineered saccharomyces",
+    "saccharomyces expressing",
+    "recombinant escherichia coli",
+    "escherichia coli expressing",
+    "e. coli expressing",
+    "transgenic chlamydomonas",
+    "chlamydomonas expressing",
+    "xenopus oocytes",
+    "transgenic soybean"
+]
 
 
-def shortlist(rows, seen):
-    kept = []
-    for row in rows:
-        oid = (row.get("OpenAlex_ID") or "").strip()
-        doi = (row.get("DOI") or "").strip()
-        identity = oid or doi
-        if not identity or identity in seen:
+def classify_paper(title, abstract, work_type):
+    title_clean = clean(title)
+    abstract_clean = clean(abstract)
+    combined = title_clean + " " + abstract_clean
+
+    if not any(
+        term in combined
+        for term in chlorella_terms
+    ):
+        return "DROP", "No Chlorella-related organism"
+
+    if any(
+        term in combined
+        for term in review_terms
+    ):
+        return "DROP", "Review/perspective"
+
+    if any(
+        pattern in combined
+        for pattern in other_organism_patterns
+    ):
+        return "DROP", "Another organism appears to be engineered"
+
+    title_has_chlorella = any(
+        term in title_clean
+        for term in chlorella_terms
+    )
+
+    title_has_engineering = any(
+        term in title_clean
+        for term in strong_engineering_terms
+    )
+
+    combined_has_engineering = any(
+        term in combined
+        for term in strong_engineering_terms
+    )
+
+    if title_has_chlorella and title_has_engineering:
+        return "KEEP", "Title directly indicates Chlorella engineering"
+
+    if title_has_chlorella and combined_has_engineering:
+        return "CHECK", "Chlorella and engineering evidence in record"
+
+    return "DROP", "Insufficient evidence of direct Chlorella engineering"
+
+
+# ==========================================================
+# OPENALEX REQUEST
+# ==========================================================
+
+def openalex_request(params, max_retries=5):
+    params["api_key"] = API_KEY
+
+    url = (
+        BASE_URL
+        + "?"
+        + urllib.parse.urlencode(params)
+    )
+
+    for attempt in range(max_retries):
+        try:
+            with urllib.request.urlopen(
+                url,
+                timeout=30
+            ) as response:
+                return json.loads(
+                    response.read().decode("utf-8")
+                )
+
+        except urllib.error.HTTPError as error:
+
+            if error.code == 429:
+                wait_seconds = min(
+                    60,
+                    5 * (2 ** attempt)
+                )
+
+                print(
+                    f"Rate limited by OpenAlex. "
+                    f"Waiting {wait_seconds}s before retry..."
+                )
+
+                time.sleep(wait_seconds)
+                continue
+
+            raise
+
+        except Exception:
+            if attempt == max_retries - 1:
+                raise
+
+            time.sleep(5)
+
+    raise RuntimeError(
+        "OpenAlex request failed after repeated retries."
+    )
+
+
+# ==========================================================
+# SEARCH
+# ==========================================================
+
+seen_ids = load_seen_ids()
+newly_seen_ids = set()
+candidate_papers = {}
+
+print(
+    f"Checking papers newly indexed since {from_date}"
+)
+
+successful_queries = 0
+
+for query_number, query in enumerate(
+    search_queries,
+    start=1
+):
+
+    print(
+        f"[{query_number}/{len(search_queries)}] {query}"
+    )
+
+    params = {
+        "search": query,
+        "filter": f"from_created_date:{from_date}",
+        "per-page": 100
+    }
+
+    try:
+        data = openalex_request(params)
+
+    except Exception as error:
+        print(
+            f"  ERROR: {error}"
+        )
+        continue
+
+    successful_queries += 1
+
+    results = data.get("results", [])
+
+    print(
+        f"  retrieved: {len(results)}"
+    )
+
+    for paper in results:
+
+        openalex_id = paper.get("id", "")
+
+        if not openalex_id:
             continue
-        status, confidence, reason = classify(row.get("Title", ""), row.get("Abstract", ""))
-        if status not in {"KEEP", "CHECK"}:
+
+        newly_seen_ids.add(openalex_id)
+
+        if openalex_id in seen_ids:
             continue
-        row["Screen_status"] = status
-        row["Screen_confidence"] = confidence
-        row["Screen_reason"] = reason
-        kept.append(row)
 
-    # Fuzzy-title dedupe within this week's candidates.
-    deduped = []
-    for paper in kept:
-        if any(title_similarity(paper.get("Title", ""), x.get("Title", "")) >= 0.92 for x in deduped):
+        title = paper.get(
+            "display_name",
+            ""
+        )
+
+        abstract = reconstruct_abstract(
+            paper.get(
+                "abstract_inverted_index"
+            )
+        )
+
+        work_type = paper.get(
+            "type",
+            ""
+        )
+
+        status, reason = classify_paper(
+            title,
+            abstract,
+            work_type
+        )
+
+        if status not in [
+            "KEEP",
+            "CHECK"
+        ]:
             continue
-        deduped.append(paper)
-    deduped.sort(key=lambda r: (0 if r["Screen_status"] == "KEEP" else 1,
-                                -int(r["Screen_confidence"])))
-    return deduped
+
+        doi = paper.get(
+            "doi",
+            ""
+        )
+
+        year = paper.get(
+            "publication_year",
+            ""
+        )
+
+        authors = get_authors(paper)
+
+        candidate_papers[
+            openalex_id
+        ] = {
+            "status": status,
+            "reason": reason,
+            "title": title,
+            "year": year,
+            "authors": authors,
+            "doi": doi,
+            "openalex_id": openalex_id
+        }
+
+    # Be polite to API even when allowance is healthy
+    time.sleep(1)
 
 
-def write_outputs(matches, since):
-    if matches:
-        fields = list(matches[0].keys())
-        with MATCHES_FILE.open("w", newline="", encoding="utf-8-sig") as fh:
-            writer = csv.DictWriter(fh, fieldnames=fields)
-            writer.writeheader()
-            writer.writerows(matches)
-    else:
-        MATCHES_FILE.write_text("", encoding="utf-8")
+# ==========================================================
+# FAIL LOUDLY IF API DIDN'T WORK
+# ==========================================================
 
-    lines = [
-        f"# New Chlorella genetic-engineering candidates ({date.today().isoformat()})",
-        "",
-        f"OpenAlex records newly indexed since **{since.isoformat()}** were searched and screened using the repository's strict inclusion rules.",
-        "",
-    ]
-    if not matches:
-        lines.append("No new KEEP/CHECK candidates were found.")
-    else:
-        lines.append(f"Found **{len(matches)}** new plausible candidate(s):")
-        lines.append("")
-        for r in matches:
-            title = r.get("Title", "Untitled")
-            year = r.get("Year", "")
-            status = r.get("Screen_status", "")
-            confidence = r.get("Screen_confidence", "")
-            doi = r.get("DOI", "") or r.get("Landing_page", "")
-            reason = r.get("Screen_reason", "")
-            lines.append(f"- **[{status} {confidence}%] {title}** ({year})")
-            if doi:
-                lines.append(f"  - Link: {doi}")
-            if reason:
-                lines.append(f"  - Screen: {reason}")
-    ISSUE_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+if successful_queries == 0:
+    raise RuntimeError(
+        "All OpenAlex queries failed. "
+        "The workflow did not complete a valid literature check."
+    )
 
 
-def main():
-    seen = load_seen()
-    rows, since = search_new()
-    matches = shortlist(rows, seen)
-    write_outputs(matches, since)
+# ==========================================================
+# UPDATE SEEN IDS
+# ==========================================================
 
-    # Mark every newly retrieved candidate as seen so the same indexed record does
-    # not repeatedly trigger later weeks. The lookback overlap protects against
-    # delayed scheduling while seen IDs prevent duplicate notifications.
-    for row in rows:
-        identity = (row.get("OpenAlex_ID") or row.get("DOI") or "").strip()
-        if identity:
-            seen.add(identity)
-    save_seen(seen)
-
-    # GitHub Actions reads this to decide whether to open an issue.
-    output = os.environ.get("GITHUB_OUTPUT")
-    if output:
-        with open(output, "a", encoding="utf-8") as fh:
-            fh.write(f"match_count={len(matches)}\n")
-    print(f"Weekly matches: {len(matches)}")
+seen_ids.update(newly_seen_ids)
+save_seen_ids(seen_ids)
 
 
-if __name__ == "__main__":
-    main()
+# ==========================================================
+# CREATE NOTIFICATION FILE
+# ==========================================================
+
+if candidate_papers:
+
+    with open(
+        new_candidates_file,
+        "w",
+        encoding="utf-8"
+    ) as f:
+
+        f.write(
+            "# New Chlorella genetic-engineering candidates\n\n"
+        )
+
+        f.write(
+            f"Checked OpenAlex records newly indexed since "
+            f"**{from_date}**.\n\n"
+        )
+
+        for paper in candidate_papers.values():
+
+            f.write(
+                f"## [{paper['status']}] "
+                f"{paper['title']}\n\n"
+            )
+
+            if paper["year"]:
+                f.write(
+                    f"- **Year:** {paper['year']}\n"
+                )
+
+            if paper["authors"]:
+                f.write(
+                    f"- **Authors:** {paper['authors']}\n"
+                )
+
+            f.write(
+                f"- **Screen:** {paper['reason']}\n"
+            )
+
+            if paper["doi"]:
+                f.write(
+                    f"- **DOI:** {paper['doi']}\n"
+                )
+
+            f.write(
+                f"- **OpenAlex:** {paper['openalex_id']}\n\n"
+            )
+
+else:
+
+    # Remove stale candidate file from a previous run
+    if new_candidates_file.exists():
+        new_candidates_file.unlink()
+
+
+# ==========================================================
+# SUMMARY
+# ==========================================================
+
+print()
+print("================================")
+print("WEEKLY WATCH COMPLETE")
+print("--------------------------------")
+print(
+    "Successful OpenAlex queries:",
+    successful_queries
+)
+print(
+    "Newly indexed records seen:",
+    len(newly_seen_ids)
+)
+print(
+    "New plausible candidates:",
+    len(candidate_papers)
+)
+print("================================")
