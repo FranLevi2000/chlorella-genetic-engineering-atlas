@@ -29,14 +29,11 @@ data_folder.mkdir(exist_ok=True)
 seen_file = data_folder / "seen_openalex_ids.txt"
 new_candidates_file = data_folder / "new_candidates.md"
 
-# Look back 8 days so weekly runs overlap slightly
-# and we don't miss papers indexed near the boundary.
+# Look back 8 days to avoid missing papers near weekly boundaries
 today_utc = datetime.now(timezone.utc).date()
 from_date = today_utc - timedelta(days=8)
 
-# Much smaller weekly query set.
-# Historical retrieval used many queries; weekly monitoring
-# only needs broad high-recall searches on newly indexed work.
+# Keep the weekly monitor lightweight
 search_queries = [
     'Chlorella AND (CRISPR OR Cas9 OR "genome editing" OR "gene editing")',
     'Chlorella AND ("genetic transformation" OR transformant OR transgenic)',
@@ -71,7 +68,10 @@ def reconstruct_abstract(inverted_index):
 def clean(text):
     if not text:
         return ""
-    return " ".join(str(text).lower().split())
+
+    return " ".join(
+        str(text).lower().split()
+    )
 
 
 def get_authors(paper):
@@ -91,7 +91,12 @@ def load_seen_ids():
     if not seen_file.exists():
         return set()
 
-    with open(seen_file, "r", encoding="utf-8") as f:
+    with open(
+        seen_file,
+        "r",
+        encoding="utf-8"
+    ) as f:
+
         return {
             line.strip()
             for line in f
@@ -100,13 +105,18 @@ def load_seen_ids():
 
 
 def save_seen_ids(ids):
-    with open(seen_file, "w", encoding="utf-8") as f:
+    with open(
+        seen_file,
+        "w",
+        encoding="utf-8"
+    ) as f:
+
         for openalex_id in sorted(ids):
             f.write(openalex_id + "\n")
 
 
 # ==========================================================
-# STRICT SCREEN
+# SCREENING TERMS
 # ==========================================================
 
 chlorella_terms = [
@@ -114,6 +124,7 @@ chlorella_terms = [
     "parachlorella",
     "auxenochlorella"
 ]
+
 
 strong_engineering_terms = [
     "genetic transformation",
@@ -141,6 +152,7 @@ strong_engineering_terms = [
     "stable integration"
 ]
 
+
 review_terms = [
     "this review",
     "in this review",
@@ -152,6 +164,7 @@ review_terms = [
     "recent progress",
     "overview"
 ]
+
 
 other_organism_patterns = [
     "transgenic arabidopsis",
@@ -170,28 +183,46 @@ other_organism_patterns = [
 ]
 
 
+# ==========================================================
+# CLASSIFIER
+# ==========================================================
+
 def classify_paper(title, abstract, work_type):
     title_clean = clean(title)
     abstract_clean = clean(abstract)
-    combined = title_clean + " " + abstract_clean
+
+    combined = (
+        title_clean
+        + " "
+        + abstract_clean
+    )
 
     if not any(
         term in combined
         for term in chlorella_terms
     ):
-        return "DROP", "No Chlorella-related organism"
+        return (
+            "DROP",
+            "No Chlorella-related organism"
+        )
 
     if any(
         term in combined
         for term in review_terms
     ):
-        return "DROP", "Review/perspective"
+        return (
+            "DROP",
+            "Review/perspective"
+        )
 
     if any(
         pattern in combined
         for pattern in other_organism_patterns
     ):
-        return "DROP", "Another organism appears to be engineered"
+        return (
+            "DROP",
+            "Another organism appears to be engineered"
+        )
 
     title_has_chlorella = any(
         term in title_clean
@@ -208,20 +239,35 @@ def classify_paper(title, abstract, work_type):
         for term in strong_engineering_terms
     )
 
-    if title_has_chlorella and title_has_engineering:
-        return "KEEP", "Title directly indicates Chlorella engineering"
+    if (
+        title_has_chlorella
+        and title_has_engineering
+    ):
+        return (
+            "KEEP",
+            "Title directly indicates Chlorella engineering"
+        )
 
-    if title_has_chlorella and combined_has_engineering:
-        return "CHECK", "Chlorella and engineering evidence in record"
+    if (
+        title_has_chlorella
+        and combined_has_engineering
+    ):
+        return (
+            "CHECK",
+            "Chlorella and engineering evidence in record"
+        )
 
-    return "DROP", "Insufficient evidence of direct Chlorella engineering"
+    return (
+        "DROP",
+        "Insufficient evidence of direct Chlorella engineering"
+    )
 
 
 # ==========================================================
 # OPENALEX REQUEST
 # ==========================================================
 
-def openalex_request(params, max_retries=5):
+def openalex_request(params):
     params["api_key"] = API_KEY
 
     url = (
@@ -230,43 +276,26 @@ def openalex_request(params, max_retries=5):
         + urllib.parse.urlencode(params)
     )
 
-    for attempt in range(max_retries):
-        try:
-            with urllib.request.urlopen(
-                url,
-                timeout=30
-            ) as response:
-                return json.loads(
-                    response.read().decode("utf-8")
-                )
+    try:
 
-        except urllib.error.HTTPError as error:
+        with urllib.request.urlopen(
+            url,
+            timeout=20
+        ) as response:
 
-            if error.code == 429:
-                wait_seconds = min(
-                    60,
-                    5 * (2 ** attempt)
-                )
+            return json.loads(
+                response.read().decode("utf-8")
+            )
 
-                print(
-                    f"Rate limited by OpenAlex. "
-                    f"Waiting {wait_seconds}s before retry..."
-                )
+    except urllib.error.HTTPError as error:
 
-                time.sleep(wait_seconds)
-                continue
+        if error.code == 429:
+            raise RuntimeError(
+                "OpenAlex rate limit reached. "
+                "Try again after the daily quota resets."
+            )
 
-            raise
-
-        except Exception:
-            if attempt == max_retries - 1:
-                raise
-
-            time.sleep(5)
-
-    raise RuntimeError(
-        "OpenAlex request failed after repeated retries."
-    )
+        raise
 
 
 # ==========================================================
@@ -274,14 +303,20 @@ def openalex_request(params, max_retries=5):
 # ==========================================================
 
 seen_ids = load_seen_ids()
+
 newly_seen_ids = set()
+
 candidate_papers = {}
+
+successful_queries = 0
+
+rate_limited = False
+
 
 print(
     f"Checking papers newly indexed since {from_date}"
 )
 
-successful_queries = 0
 
 for query_number, query in enumerate(
     search_queries,
@@ -289,7 +324,8 @@ for query_number, query in enumerate(
 ):
 
     print(
-        f"[{query_number}/{len(search_queries)}] {query}"
+        f"[{query_number}/{len(search_queries)}] {query}",
+        flush=True
     )
 
     params = {
@@ -299,33 +335,63 @@ for query_number, query in enumerate(
     }
 
     try:
+
         data = openalex_request(params)
 
-    except Exception as error:
+    except RuntimeError as error:
+
         print(
-            f"  ERROR: {error}"
+            f"  ERROR: {error}",
+            flush=True
         )
+
+        if "rate limit" in str(error).lower():
+            rate_limited = True
+            break
+
         continue
+
+    except Exception as error:
+
+        print(
+            f"  ERROR: {error}",
+            flush=True
+        )
+
+        continue
+
 
     successful_queries += 1
 
-    results = data.get("results", [])
+    results = data.get(
+        "results",
+        []
+    )
 
     print(
-        f"  retrieved: {len(results)}"
+        f"  retrieved: {len(results)}",
+        flush=True
     )
+
 
     for paper in results:
 
-        openalex_id = paper.get("id", "")
+        openalex_id = paper.get(
+            "id",
+            ""
+        )
 
         if not openalex_id:
             continue
 
-        newly_seen_ids.add(openalex_id)
+        newly_seen_ids.add(
+            openalex_id
+        )
+
 
         if openalex_id in seen_ids:
             continue
+
 
         title = paper.get(
             "display_name",
@@ -343,17 +409,20 @@ for query_number, query in enumerate(
             ""
         )
 
+
         status, reason = classify_paper(
             title,
             abstract,
             work_type
         )
 
+
         if status not in [
             "KEEP",
             "CHECK"
         ]:
             continue
+
 
         doi = paper.get(
             "doi",
@@ -365,11 +434,15 @@ for query_number, query in enumerate(
             ""
         )
 
-        authors = get_authors(paper)
+        authors = get_authors(
+            paper
+        )
+
 
         candidate_papers[
             openalex_id
         ] = {
+
             "status": status,
             "reason": reason,
             "title": title,
@@ -377,20 +450,31 @@ for query_number, query in enumerate(
             "authors": authors,
             "doi": doi,
             "openalex_id": openalex_id
+
         }
 
-    # Be polite to API even when allowance is healthy
+
+    # Small pause between successful requests
     time.sleep(1)
 
 
 # ==========================================================
-# FAIL LOUDLY IF API DIDN'T WORK
+# FAIL CLEARLY IF RATE-LIMITED
 # ==========================================================
 
-if successful_queries == 0:
+if rate_limited:
+
     raise RuntimeError(
-        "All OpenAlex queries failed. "
-        "The workflow did not complete a valid literature check."
+        "Weekly literature check stopped because "
+        "the OpenAlex daily rate limit was reached."
+    )
+
+
+if successful_queries == 0:
+
+    raise RuntimeError(
+        "No OpenAlex queries completed successfully. "
+        "The literature check did not run."
     )
 
 
@@ -398,8 +482,13 @@ if successful_queries == 0:
 # UPDATE SEEN IDS
 # ==========================================================
 
-seen_ids.update(newly_seen_ids)
-save_seen_ids(seen_ids)
+seen_ids.update(
+    newly_seen_ids
+)
+
+save_seen_ids(
+    seen_ids
+)
 
 
 # ==========================================================
@@ -423,6 +512,7 @@ if candidate_papers:
             f"**{from_date}**.\n\n"
         )
 
+
         for paper in candidate_papers.values():
 
             f.write(
@@ -431,11 +521,13 @@ if candidate_papers:
             )
 
             if paper["year"]:
+
                 f.write(
                     f"- **Year:** {paper['year']}\n"
                 )
 
             if paper["authors"]:
+
                 f.write(
                     f"- **Authors:** {paper['authors']}\n"
                 )
@@ -445,6 +537,7 @@ if candidate_papers:
             )
 
             if paper["doi"]:
+
                 f.write(
                     f"- **DOI:** {paper['doi']}\n"
                 )
@@ -453,9 +546,9 @@ if candidate_papers:
                 f"- **OpenAlex:** {paper['openalex_id']}\n\n"
             )
 
+
 else:
 
-    # Remove stale candidate file from a previous run
     if new_candidates_file.exists():
         new_candidates_file.unlink()
 
